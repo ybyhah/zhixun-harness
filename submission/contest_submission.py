@@ -1,407 +1,670 @@
-"""contest.harness.workspace.v2 提交物：把官方 baselines 续训接到 SDK 轮次契约。
-
-每轮都从平台父检查点续训，并真实调用一次模型（读历史 → 提下一轮续训超参，满足
-「每轮至少一次模型调用」，也体现 Agent 自主决策）。密钥不入镜像：模型只经 rnd.model()。
-自评无效：候选分数由平台 submit_candidate 后测量。
-"""
+"""Industrial training entry point for contest.harness.workspace.v2."""
+from collections import Counter
+import hashlib
 import json
 import os
-import subprocess
-import sys
+from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+from baselines.model import Model, checkpoint_digest
+import numpy as np
+
+from adaptive import menus, recipes, search, stage_data
+import rehearsal
+from stage_gate import StageGate, metric_name, number, platform_check, stage_parent_metrics, summary_metrics
 
 TASKS = ("classification", "regression")
 PREDICT_ARGV = ["python3", "/app/harness.py", "predict"]
-BASELINES_DIR = Path(__file__).resolve().parent / "baselines"   # 镜像内 /app/baselines
-EPOCH_RANGE = (1, 50)
-LR_RANGE = (1e-6, 0.1)
-_MODEL_CACHE: dict = {}
+CHECKPOINT = "checkpoint.npz"
+ROUND_CONFIG_LIMIT = 65536
+PROMOTION_RESULTS = {"paired_public", "same_stage_platform", "robust_unpaired_projection",
+                     "robust_public_disagreement"}
+POLICY_VERSION = "drift-specialists-7.0"
 
 
-def _clamp(value, low, high):
-    return max(low, min(high, value))
+def _short(text, limit=180):
+    return str(text).encode("utf-8")[:limit].decode("utf-8", "ignore").strip()
 
 
-def _extract_json(text):
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("模型回复没有 JSON 对象")
-    return json.loads(text[start:end + 1])
+def _call_model(rnd, history, gate, parent_score, eligible_menus):
+    from contest_harness.errors import HarnessError
 
-
-def predict(sample, model_dir):
-    """逐样本预测：从 CONTEST_ARTIFACT_PATH 加载官方 Model，复用官方 predict 逻辑。"""
-    del model_dir  # 检查点路径以 CONTEST_ARTIFACT_PATH 为准
-    if str(BASELINES_DIR.parent) not in sys.path:
-        sys.path.insert(0, str(BASELINES_DIR.parent))
-    from baselines.model import Model
-    from baselines.predict import predict as official_predict
-
-    ckpt = os.environ["CONTEST_ARTIFACT_PATH"]
-    model = _MODEL_CACHE.get(ckpt)
-    if model is None:
-        model = _MODEL_CACHE[ckpt] = Model.load(ckpt)
-    return official_predict(model, sample.inputs)   # {"outputs": ...}，SDK 负责校验
-
-
-def _ask_model(rnd, task, metric, history):
-    """调用一次模型，让它读历史提下一轮续训超参。返回 (epochs, lr, hypothesis, call_id)。
-
-    任何失败都回退官方默认超参，但模型调用已经发生（调用在前、解析在后），
-    保证本轮必有一次真实 model_call。
-    """
-    hib = rnd.task.get("metric_direction", "higher" if task == "classification" else "lower") == "higher"
-    direction = "越大越好" if hib else "越小越好"
-    lines = []
-    for h in history[-6:]:
-        v = h.get("validation_after") or h.get("metrics") or {}
-        lines.append(f"  轮{h.get('round_index', '?')}: {json.dumps(v, ensure_ascii=False)}")
-    hist = "\n".join(lines) if lines else "  （暂无历史）"
-    user = (
-        f"数据集 {rnd.dataset_key}，任务 {task}，主指标 {metric}（{direction}）。\n"
-        f"本轮从父检查点续训，梯度只用公开训练集。历史检查点表现：\n{hist}\n\n"
-        "请给出本轮续训超参，严格只输出 JSON："
-        '{"epochs": 整数1-50, "learning_rate": 0到0.1小数, "hypothesis": "一句话理由"}'
-    )
-    epochs, lr, hypothesis = 5, None, "回退官方默认超参续训一轮"
-    receipt = rnd.model([{"role": "user", "content": user}],
-                        max_tokens=min(512, rnd.max_output_tokens), temperature=0)
+    # History is context for experiment design. Never treat its scores as a
+    # current-stage baseline or include raw sample/label data in the request.
+    recent = []
+    for item in history[-2:]:
+        config = item.get("configuration") or {}
+        recent.append([item.get("round_index"), config.get("arm"),
+                       config.get("epochs"), config.get("learning_rate"),
+                       config.get("selected_source"), config.get("gate_result")])
+    observed = None if gate is None else [
+        round(gate.shift, 3), round(gate.out_of_range, 3),
+        round(parent_score.metrics[gate.metric], 5),
+    ]
+    profile, index = rnd.dataset_key, rnd.round_index
+    default = (eligible_menus[0], 3 if profile == "A" else 2, .003 if profile != "C" else .002)
+    data = json.dumps([profile, index, observed, recent], ensure_ascii=False, separators=(",", ":"))
+    user = (f"按公开投影选择续训策略。{data}\n"
+            f"观测=[特征偏移,超范围率,父指标]，arm可选{'/'.join(eligible_menus)}。"
+            '仅输出{"arm":"…"}')
+    # The SDK requires a real call ID every round, including skips. Retry only
+    # once after a rejected RPC, and let the SDK report a failed round if the
+    # host cannot return any real call ID.
+    options = dict(max_tokens=min(48, rnd.max_output_tokens), temperature=0, enable_thinking=False,
+                   response_format={"type": "json_object"})
     try:
-        data = _extract_json(receipt.text)
-        epochs = int(_clamp(int(data["epochs"]), *EPOCH_RANGE))
-        lr = float(_clamp(float(data["learning_rate"]), *LR_RANGE))
-        if isinstance(data.get("hypothesis"), str) and data["hypothesis"].strip():
-            hypothesis = data["hypothesis"].strip()[:2000]
-    except Exception as exc:  # noqa: BLE001 —— 慢通路失败回退，不中断本轮
-        hypothesis = f"模型回复不可用（{type(exc).__name__}），回退官方默认超参"
-    return epochs, lr, hypothesis, receipt.call_id
+        receipt = rnd.model([{"role": "user", "content": user}], **options)
+    except HarnessError as exc:
+        if exc.code not in {"MODEL_RECEIPT_INVALID", "RPC_MISMATCH"}:
+            raise
+        receipt = rnd.model([{"role": "user", "content": user}],
+                            max_tokens=min(48, rnd.max_output_tokens), temperature=0)
 
-
-STALL_SKIP = 3              # 同一父模型连续多少轮无改进后跳过一轮训练
-REGRESSION_EPOCH_CAP = 5    # B/C 第 2 轮起单轮续训 epochs 上限
-NASA_TOLERANCE = 1.05
-# 回归本轮内小网格（来自 scripts/sweep_bc.py 对 B/C 公开集的扫描：B 偏好较大 lr，C 偏好小 lr 短续训）
-INNER_GRID = [(1, 0.0003), (5, 0.0003), (5, 0.001), (1, 0.01), (5, 0.01), (3, 0.003)]  # C：候选 NASA 非对称分不得比父模型差 5% 以上（高估寿命的安全护栏）
-
-
-def _num(value):
-    return isinstance(value, (int, float)) and value == value and not isinstance(value, bool)
-
-
-def _nasa(metrics):
-    for key, value in (metrics or {}).items():
-        if "nasa" in str(key).lower() and _num(value):
-            return float(value)
-    return None
-
-
-def _decide_promote(task, parent_metrics, cand_metrics, report):
-    """候选是否上线。优先用平台 submit_candidate 返回的公开验证摘要（与父模型的平台摘要比），
-    父模型平台摘要缺失（首轮）时回退 training.json 的 before/after。
-    回归任务另加 NASA 护栏：主指标变好但 NASA 明显恶化时拒绝（2026-11-25 正式评测 C 第 9 轮的教训）。
-    """
-    key = "macro_f1" if task == "classification" else "rmse"
-    source = "platform"
-    before, after = parent_metrics or {}, cand_metrics or {}
-    if not (_num(before.get(key)) and _num(after.get(key))):
-        source = "training_json"
-        before, after = report.get("validation_before", {}), report.get("validation_after", {})
-    vb, va = before.get(key), after.get(key)
-    info = {"source": source, "metric": key, "parent": vb, "candidate": va}
-    if not (_num(vb) and _num(va)):
-        return False, {**info, "reason": "metric_missing"}
-    better = va > vb if task == "classification" else va < vb
-    if not better:
-        return False, {**info, "reason": "not_better"}
-    nb, na = _nasa(before), _nasa(after)
-    if nb is not None and na is not None:
-        info.update(parent_nasa=nb, candidate_nasa=na)
-        if na > nb * NASA_TOLERANCE:
-            return False, {**info, "reason": "nasa_veto"}
-    return True, {**info, "reason": "better"}
-
-
-def _load_state(rnd):
-    """读取上一轮 /state 里的 harness_state.json（失败则空状态，不中断）。"""
+    arm, epochs, lr = default
+    hypothesis = "按本轮分布和历史反馈试验保守续训配置"
     try:
-        if rnd.state_path:
-            path = Path(rnd.state_path) / "harness_state.json"
-            if path.is_file():
-                data = json.loads(path.read_text())
-                if isinstance(data, dict):
-                    return data
-    except Exception:  # noqa: BLE001
-        pass
-    return {}
-
-
-def _save_state(rnd, state):
-    try:
-        work = Path(os.environ.get("CONTEST_WORK", "/workspace"))
-        target = work / f"state-r{rnd.round_index}"
-        if target.exists():
-            return
-        target.mkdir(parents=True)
-        (target / "harness_state.json").write_text(json.dumps(state, ensure_ascii=False))
-        rnd.save_state(target)
-    except Exception as exc:  # noqa: BLE001 —— 状态只是优化，不让本轮失败
-        print(f"save_state failed: {exc!r}", file=sys.stderr)
-
-
-def _dedupe(epochs, lr, default_lr, tried):
-    """同一父模型、同一 (epochs, lr) 在 seed=42 下结果逐位相同，重跑纯属浪费：
-    确定性换轴（先减半学习率，再缩短 epochs），直到出现未试过的组合。"""
-    cur_lr = lr if lr is not None else default_lr
-    seen = {(int(e), round(float(l), 10)) for e, l in tried}
-    e, l = epochs, cur_lr
-    for step in range(8):
-        if (int(e), round(float(l), 10)) not in seen:
-            break
-        if step % 2 == 0:
-            l = max(LR_RANGE[0], l / 2)
+        raw = receipt.text
+        if raw.find("{") < 0 or raw.rfind("}") < raw.find("{"):
+            raise ValueError("JSON reply required")
+        suggestion = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+        selected = suggestion.get("arm")
+        if selected in eligible_menus:
+            arm = selected
+        count = suggestion.get("e", suggestion.get("epochs"))
+        if type(count) is int:
+            epochs = count
+        rate = suggestion.get("lr", suggestion.get("learning_rate"))
+        if number(rate) and rate > 0:
+            lr = float(rate)
+        why = suggestion.get("why", suggestion.get("hypothesis"))
+        if isinstance(why, str) and why.strip():
+            hypothesis = _short(why) or hypothesis
+    except (ValueError, AttributeError, TypeError):
+        raw = receipt.text if isinstance(receipt.text, str) else ""
+        scalar = raw.strip(" \r\n\t`'\"").lower()
+        parsed_arm = re.search(r'["\']?arm["\']?\s*[:=]\s*["\']?([a-z_]+)', raw.lower())
+        selected = parsed_arm.group(1) if parsed_arm else scalar
+        if selected in eligible_menus:
+            arm = selected
+            hypothesis = f"平台建议 {arm}，在本轮同批公开投影上比较"
         else:
-            e = max(1, e - 2)
-    changed = (e, l) != (epochs, cur_lr)
-    return e, (l if changed or lr is not None else None), changed
+            hypothesis = "使用公开投影与历史记录确定候选训练策略"
+    return arm, epochs, lr, hypothesis, receipt
 
 
-B_SWITCH_SEQUENCE = ((5, 0.001), (3, 0.0005), (8, 0.0003))   # 49 分镜像 B 的停滞换轴序列
+def _eligible_skip(history, parent_id, train_sha, val_sha, previous_measured, unhealthy):
+    if previous_measured < 3 or unhealthy or len(history) < 2:
+        return False
+    for item in history[-2:]:
+        cfg = item.get("configuration") or {}
+        if (cfg.get("policy_version") != POLICY_VERSION
+                or cfg.get("parent_artifact_id") != parent_id
+                or item.get("selected_artifact_id") != parent_id
+                or cfg.get("train_sha256") != train_sha
+                or cfg.get("validation_sha256") != val_sha
+                or cfg.get("experiment_status") not in ("local_trials", "candidate_measured")
+                or cfg.get("platform_drift", {}).get("status") == "HARMFUL"):
+            return False
+    return True
 
 
-def _b_strategy(round_index, state, parent_id, tried):
-    """B 专用（移植自 2026-11-22 / 49 分镜像 _apply_profile_strategy 的 B 分支）。
-    返回 (epochs, lr, reset_optimizer_moments, 理由)；None 表示沿用 Qwen 建议。"""
-    if round_index == 1:
-        return 10, 0.001, False, "B_first_submission_start:恢复首次提交的安全起点"
-    if round_index == 2:
-        if state.get("last_promoted"):
-            return 5, 0.001, False, "B_first_submission_followup:恢复首次提交的安全续训"
-        return 10, 0.001, False, "B_first_submission_start:首轮未上线，重试安全起点"
-    if tried and not state.get("last_promoted"):
-        seen = {(int(e), round(float(l), 10)) for e, l in tried}
-        for e, l in B_SWITCH_SEQUENCE:
-            if (e, round(l, 10)) not in seen:
-                return e, l, True, "B_stagnation_switch:上一轮无改善后换轴并重置Adam动量"
-    return None
+def _previous_count(history, field):
+    return sum((item.get("configuration") or {}).get(field) is True for item in history)
 
 
-def _c_strategy(round_index, state, parent_id, tried):
-    """C 专用（来自 2026-11-25 / 54.84 分镜像的 C 逐轮配置：首轮 10 epochs lr 0.01，随后 5 epochs lr 0.001）。
-    返回 (epochs, lr, reset_optimizer_moments, 理由)；None 表示沿用 Qwen 建议。"""
-    if round_index == 1:
-        return 10, 0.01, False, "C_best_start:沿用 54.84 分版首轮配置"
-    if round_index == 2:
-        if state.get("last_promoted"):
-            return 5, 0.001, False, "C_best_followup:沿用 54.84 分版第二轮续训"
-        return 10, 0.01, False, "C_best_start:首轮未上线，重试起点"
-    return None
+def _measured_options(history, parent_id, train_sha, validation_sha):
+    options = set()
+    for record in history[-5:]:
+        config = record.get("configuration") or {}
+        if (not config.get("measured_experiment") or config.get("policy_version") != POLICY_VERSION
+                or config.get("parent_artifact_id") != parent_id
+                or config.get("train_sha256") != train_sha
+                or config.get("validation_sha256") != validation_sha):
+            continue
+        for measurement in config.get("candidate_measurements", ()):
+            option = measurement.get("trial") if isinstance(measurement, dict) else None
+            if (isinstance(option, list) and len(option) == 7 and isinstance(option[0], str)
+                    and all(number(value) for value in option[1:])):
+                options.add(tuple(option))
+    return options
 
 
-def _run_train(rnd, parent_ckpt, epochs, lr, out, reset_moments=False):
-    cmd = [sys.executable, "-m", "baselines.train",
-           "--profile", rnd.dataset_key,
-           "--train", rnd.data.train_path, "--validation", rnd.data.validation_path,
-           "--resume", str(parent_ckpt),
-           "--epochs", str(epochs), "--output", str(out),
-           "--stage-id", f"round-{rnd.round_index}"]
-    if lr is not None:
-        cmd += ["--learning-rate", str(lr)]
-    if reset_moments:
-        cmd.append("--reset-optimizer-moments")
-    env = {**os.environ, "PYTHONPATH": str(BASELINES_DIR.parent)}
-    return subprocess.run(cmd, cwd=str(BASELINES_DIR.parent), env=env,
-                          capture_output=True, text=True)
-
-
-def _nasa_np(y, p):
-    import numpy as np
-    d = np.clip(p - y, -500, 500)
-    return float(np.sum(np.where(d < 0, np.exp(-d / 13) - 1, np.exp(d / 10) - 1)))
-
-
-def _local_score(task, report, out, parent_ckpt, rnd):
-    """本地验证集打分（越小越好）。回归：RMSE，且 NASA 不得比父模型差 NASA_TOLERANCE 以上。"""
-    before, after = report.get("validation_before", {}), report.get("validation_after", {})
-    if task != "regression":
-        return {"ok": False}
-    rb, ra = before.get("rmse"), after.get("rmse")
-    if not (_num(rb) and _num(ra)):
-        return {"ok": False}
-    info = {"rmse": ra, "key": ra, "ok": ra < rb}
+def _reference(rnd, validation, parent, parent_score, gate):
+    """Load the initial platform baseline saved once as native runtime state."""
+    if rnd.round_index == 1:
+        return rnd.parent.artifact_id, parent_score, parent
+    if not rnd.state_path:
+        return None, None, None
+    state = Path(rnd.state_path)
     try:
-        if str(BASELINES_DIR.parent) not in sys.path:
-            sys.path.insert(0, str(BASELINES_DIR.parent))
-        from baselines.model import Model
-        from baselines.data import read_dataset
-        if "val" not in _MODEL_CACHE:
-            _MODEL_CACHE["val"] = read_dataset(rnd.data.validation_path, "regression", [])
-        val = _MODEL_CACHE["val"]
-        if "parent_nasa" not in _MODEL_CACHE:
-            _MODEL_CACHE["parent_nasa"] = _nasa_np(val["y"], Model.load(str(parent_ckpt)).predict(val["x"]))
-        na = _nasa_np(val["y"], Model.load(str(out / "checkpoint.npz")).predict(val["x"]))
-        info["nasa_local"] = na
-        if rnd.dataset_key == "C" and na > _MODEL_CACHE["parent_nasa"] * NASA_TOLERANCE:
-            info["ok"] = False
-    except Exception as exc:  # noqa: BLE001
-        info["nasa_error"] = type(exc).__name__
-    return info
+        descriptor = state / "reference.json"
+        checkpoint = state / "reference.npz"
+        if (not descriptor.is_file() or descriptor.is_symlink()
+                or descriptor.stat().st_size > 4096 or checkpoint.is_symlink()):
+            return None, None, None
+        stored = json.loads(descriptor.read_bytes())
+        if (stored["run_id"] != rnd.frame.get("run_id")
+                or stored["dataset_key"] != rnd.dataset_key
+                or checkpoint_digest(checkpoint) != stored["checkpoint_sha256"]):
+            return None, None, None
+        original = Model.load(checkpoint)
+        if any(original.meta.get(k) != parent.meta.get(k)
+               for k in ("task", "profile", "classes", "paths", "target_unit")):
+            return None, None, None
+        return stored["artifact_id"], gate.score(original.predict(validation["x"])), original
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None, None
+
+
+def _save_native_state(rnd, parent_path, sandbox, windows):
+    from contest_harness.errors import HarnessError
+
+    try:
+        state = sandbox / "state"
+        state.mkdir(mode=0o700)
+        reference = state / "reference.npz"
+        run_id = rnd.frame.get("run_id")
+        if rnd.round_index == 1:
+            shutil.copyfile(parent_path, reference)
+            descriptor = {"run_id": run_id, "dataset_key": rnd.dataset_key, "artifact_id": rnd.parent.artifact_id,
+                          "checkpoint_sha256": checkpoint_digest(reference)}
+            (state / "reference.json").write_text(json.dumps(descriptor), encoding="utf-8")
+        elif rnd.state_path:
+            previous = Path(rnd.state_path)
+            for name in ("reference.npz", "reference.json"):
+                source = previous / name
+                if source.is_file() and not source.is_symlink() and source.stat().st_size <= 16 * 1024 * 1024:
+                    shutil.copyfile(source, state / name)
+        rehearsal.save(state / "rehearsal.npz", windows, run_id, rnd.dataset_key)
+        limit = rnd.limits.get("state_upload_bytes_per_round")
+        if type(limit) is int and sum(item.stat().st_size for item in state.iterdir()) > limit:
+            return False
+        rnd.save_state(state)
+        return True
+    except (OSError, ValueError, HarnessError) as exc:
+        print(f"native state unavailable: {type(exc).__name__}", file=sys.stderr)
+        return False
+
+
+def _recheck_history(rnd, history, sandbox, parent, train, validation, old_windows,
+                     gate, incumbent, reference, excluded, *, deadline, unhealthy):
+    from contest_harness.errors import HarnessError
+
+    allowed = {row["artifact_id"]: row for row in rnd.artifacts
+               if isinstance(row, dict) and isinstance(row.get("artifact_id"), str)}
+    centers = np.median(train["x"], axis=0)
+    median_y = float(np.median(train["y"]))
+    similarity = {}
+    for window in old_windows:
+        earlier = np.median(window.x_train, axis=0)
+        moved = np.abs(centers - earlier) / np.maximum(parent.scale, 1e-9)
+        distance = float(np.quantile(moved, .85))
+        if gate.profile != "A":
+            distance += .7 * abs(median_y - float(np.median(window.y_train))) / parent.meta["target_scale"]
+        previous = similarity.get(window.artifact_id, float("inf"))
+        similarity[window.artifact_id] = min(previous, distance)
+    ranked = sorted(reversed(history), key=lambda record:
+                    similarity.get(record.get("selected_artifact_id"), float("inf")))
+    checked = 0
+    for record in ranked:
+        if checked >= (2 if unhealthy else 1) or time.monotonic() + 3 >= deadline:
+            break
+        if not isinstance(record, dict):
+            continue
+        artifact = record.get("selected_artifact_id")
+        if artifact in excluded or artifact not in allowed:
+            continue
+        source = record.get("configuration") or {}
+        if source.get("selected_source") != "candidate":
+            continue
+        manifest = allowed[artifact].get("artifact") or {}
+        if manifest.get("predict_argv") != PREDICT_ARGV or manifest.get("checkpoint_paths") != [CHECKPOINT]:
+            continue
+        files = allowed[artifact].get("files") or []
+        if not files or any(not isinstance(f, dict) or type(f.get("size_bytes")) is not int for f in files):
+            continue
+        if sum(f["size_bytes"] for f in files) > 2 * 1024 * 1024:
+            continue
+        checked += 1
+        excluded.add(artifact)
+        try:
+            restored = rnd.restore_artifact(artifact, sandbox / f"restored-{checked}")
+            model = Model.load(restored / CHECKPOINT)
+            if any(model.meta.get(k) != parent.meta.get(k)
+                   for k in ("task", "profile", "classes", "paths", "target_unit")):
+                continue
+            score = gate.score(model.predict(validation["x"]))
+            if (gate.check(score, incumbent, improve=True) == "passed"
+                    and (reference is None or gate.check(score, reference, improve=False) == "passed")):
+                return artifact, record["id"], score, model
+        except (OSError, ValueError, KeyError, HarnessError) as exc:
+            print(f"historical artifact recheck failed: {type(exc).__name__}", file=sys.stderr)
+    return None
+
+
+def _write_candidate(directory, candidate, config, parent, attempts):
+    directory.mkdir(mode=0o700)
+    path = directory / CHECKPOINT
+    candidate.model.save(path)
+    report = {
+        "format": "contest.cpu-adaptation-report.v2",
+        "profile": config["dataset_key"], "round_index": config["round_index"],
+        "seed": candidate.model.meta["seed"], "configuration": config,
+        "parent_checkpoint_sha256": config["parent_checkpoint_sha256"],
+        "checkpoint_sha256": checkpoint_digest(path),
+        "initial_steps": parent.meta["steps"], "final_steps": candidate.model.meta["steps"],
+        "validation_before": config["current_parent_public_metrics"],
+        "validation_after": candidate.score.metrics, "experiments": attempts,
+    }
+    (directory / "training.json").write_text(
+        json.dumps(report, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def _archived_specialist(rnd, history, sandbox, parent):
+    """Recover a previously accepted local correction after a global refit."""
+    from contest_harness.errors import HarnessError
+
+    if any(head.config["kind"] == "spectral_ridge" for head in parent.scopes):
+        return ()
+    available = {entry.get("artifact_id"): entry for entry in rnd.artifacts if isinstance(entry, dict)}
+    for item in reversed(history):
+        config = item.get("configuration") or {}
+        arm = config.get("arm") or ""
+        if (config.get("selected_source") != "candidate" or not isinstance(arm, str)
+                or not arm.startswith(("drift_spectral_", "drift_active_"))):
+            continue
+        identity = item.get("selected_artifact_id")
+        entry = available.get(identity, {})
+        files = entry.get("files") or []
+        if (not files or any(not isinstance(f, dict) or type(f.get("size_bytes")) is not int for f in files)
+                or sum(f["size_bytes"] for f in files) > 2 * 1024 * 1024):
+            continue
+        try:
+            saved = rnd.restore_artifact(identity, sandbox / "historical-specialist")
+            model = Model.load(saved / CHECKPOINT)
+            if any(model.meta.get(k) != parent.meta.get(k) for k in ("profile", "paths", "task", "target_unit")):
+                return ()
+            return tuple(head for head in model.scopes
+                         if head.config["kind"] == "spectral_ridge" and "route_coef" in head.tensors)
+        except (OSError, ValueError, HarnessError) as exc:
+            print(f"historical specialist unavailable: {type(exc).__name__}", file=sys.stderr)
+            return ()
+    return ()
+
+
+def _fit_round_config(config):
+    raw = json.dumps(config, allow_nan=False, separators=(",", ":")).encode()
+    if len(raw) <= ROUND_CONFIG_LIMIT:
+        return
+    compact = []
+    for attempt in config["attempts"]:
+        trials = attempt["evaluations"]
+        representative = next((trial for trial in trials if trial.get("gate") == "passed"), None)
+        if representative is None and trials:
+            representative = trials[0]
+        compact.append({
+            **{key: value for key, value in attempt.items() if key != "evaluations"},
+            "evaluation_count": len(trials),
+            "evaluations": [representative] if representative is not None else [],
+        })
+    config["attempts"] = compact
+    config["attempt_details_compacted"] = True
+
+
+def _finish(rnd, history, receipt, hypothesis, config, selected, change, reason,
+            attempts, submitted, started, processor_time, seed):
+    call_ids = list(rnd.call_ids)
+    history_ids = [item["id"] for item in history]
+    measured = bool(submitted)
+    complete = bool(attempts and any(attempt["evaluations"] for attempt in attempts))
+    gate_counts = Counter(event.get("gate", "unavailable").split(":")[0]
+                          for attempt in attempts for event in attempt["evaluations"])
+    config.update({
+        "current_model_call_id": receipt.call_id,
+        "measured_experiment": measured,
+        "complete_experiment": complete,
+        "measured_loops_total": _previous_count(history, "measured_experiment") + int(measured),
+        "complete_loops_total": _previous_count(history, "complete_experiment") + int(complete),
+        "local_wall_seconds": round(time.monotonic() - started, 4),
+        "local_cpu_seconds": round(time.process_time() - processor_time, 4),
+        "attempts": attempts,
+        "local_gate_counts": dict(gate_counts),
+        "loop_evidence": {
+            "history_read": True, "history_ids": history_ids, "model_call_ids": call_ids,
+            "hypothesis_recorded": True, "experiment_status": config["experiment_status"],
+            "decision_source": config["decision_source"], "complete": complete,
+        },
+        "report_evidence": {
+            "hypothesis": hypothesis, "change_summary": change, "reason": reason,
+            "history_ids": history_ids, "model_call_ids": call_ids,
+            "candidate_count": len(submitted), "candidate_artifact_ids": submitted,
+            "selected_artifact_id": selected,
+        },
+    })
+    response = getattr(receipt, "response", {})
+    usage = response.get("usage", {}) if isinstance(response, dict) else {}
+    if isinstance(usage, dict):
+        config["model_usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                                 if type(usage.get(key)) is int and usage[key] >= 0}
+    _fit_round_config(config)
+    rnd.finish(selected_artifact_id=selected, hypothesis=hypothesis,
+               change_summary=change, reason=reason, configuration=config, seed=seed,
+               history_ids=history_ids, model_call_ids=call_ids)
+
+
+def _parent_path(rnd):
+    declared = rnd.parent.descriptor["checkpoint_paths"]
+    name = CHECKPOINT if CHECKPOINT in declared else next(
+        (path for path in declared if path.endswith(".npz")), CHECKPOINT)
+    path = rnd.parent.path(name)
+    # ParentView checks against the file manifest. Match the round's explicit
+    # continuation digest as well.
+    digest = rnd.parent.checkpoint_sha256
+    if checkpoint_digest(path) != (digest if digest.startswith("sha256:") else "sha256:" + digest):
+        raise ValueError("checkpoint does not match the round parent digest")
+    return path
 
 
 def train(rnd):
-    task = rnd.task["task"]
-    metric = rnd.task.get("metric", "macro_f1" if task == "classification" else "rmse")
-    parent_ckpt = rnd.parent.path("checkpoint.npz")          # 摘要校验在 /previous 完成
+    from contest_harness.errors import HarnessError
+
+    started, processor_time = time.monotonic(), time.process_time()
+    wall = rnd.wall_seconds if number(rnd.wall_seconds) and rnd.wall_seconds > 0 else 60
+    # Leave time for the platform's own inference/validation and completion RPC.
+    hard_local_deadline = started + max(1, wall - min(25, max(5, wall / 3)))
     history = rnd.history()
-    epochs, lr, hypothesis, call_id = _ask_model(rnd, task, metric, history)
-    state = _load_state(rnd)
+    profile = rnd.dataset_key
+    task = rnd.task["task"]
+    main_metric = metric_name(rnd.task.get("metric", "macro_f1" if task == "classification" else "rmse"))
+    direction = rnd.task.get("metric_direction", "higher" if task == "classification" else "lower")
     parent_id = rnd.parent.artifact_id
-    parent_metrics = (state.get("metrics") or {}).get(parent_id)
-    tried = (state.get("tried") or {}).get(parent_id, [])
+    config = {
+        "policy_version": POLICY_VERSION, "dataset_key": profile,
+        "round_index": rnd.round_index, "stage_id": rnd.stage_id,
+        "parent_artifact_id": parent_id, "parent_checkpoint_sha256": rnd.parent.checkpoint_sha256,
+        "epochs": 0, "learning_rate": None, "arm": None, "selected_source": "parent",
+        "platform_metrics": {}, "selected_platform_metrics": {},
+        "decision_source": "paired_public", "experiment_status": "not_started",
+    }
+    gate = parent_score = None
+    prepare_error = None
+    seed = 42
     try:
-        default_lr = float(json.loads((BASELINES_DIR / "configs" / f"{rnd.dataset_key}.json")
-                                      .read_text())["learning_rate"])
-    except Exception:  # noqa: BLE001
-        default_lr = 0.003
-    stall = int(state.get("stall", 0))
-    if stall >= STALL_SKIP and len(history) >= 3:
-        # 资源效率：同一父模型连续 STALL_SKIP 轮无改进 → 本轮不训练，保留父模型，
-        # 并清零计数，下一轮再以去重后的新组合尝试一次（避免永久停训丢掉后续提升）。
-        _save_state(rnd, {**state, "stall": 0})
-        rnd.finish(
-            selected_artifact_id=parent_id, hypothesis=hypothesis,
-            change_summary=f"连续 {stall} 轮候选未优于父模型，本轮跳过训练以节省资源",
-            reason=(f"资源门控：父模型 {parent_id} 已连续 {stall} 轮未被超越，跳过训练、保留父模型；"
-                    f"模型建议调用 {call_id}。下一轮恢复搜索。")[:3900],
-            configuration={"training_skipped": True, "stall": stall, "model_call_id": call_id},
-            seed=42, history_ids=[h["id"] for h in history],
-            model_call_ids=list(rnd.call_ids))
-        return
-    key = str(rnd.dataset_key).upper()
-    is_b = key == "B"
-    fixed = key in ("B", "C")        # B/C 走固定策略序列，每轮提交候选，不做本地小网格筛选
-    reset_moments = False
-    deduped = False
-    if fixed:
-        # B：2026-11-22（49 分）镜像的固定起点 + 停滞换轴并重置 Adam 动量（隐藏集 RMSE 最低）
-        # C：2026-11-25（54.84 分）镜像的起点 (10, 0.01) → (5, 0.001)（隐藏集 RMSE/NASA 最好）
-        cfg = (_b_strategy if is_b else _c_strategy)(rnd.round_index, state, parent_id, tried)
-        if cfg is not None:
-            epochs, lr, reset_moments, why = cfg
-            hypothesis = (hypothesis + f"；{why}")[:2000]
-        else:
-            if not is_b:
-                epochs = min(epochs, REGRESSION_EPOCH_CAP)
-            # 固定序列用完后沿用 Qwen 建议，但避免同一父模型重复组合
-            epochs, lr, deduped = _dedupe(epochs, lr, default_lr, tried)
-    elif task == "regression":
-        epochs = min(epochs, REGRESSION_EPOCH_CAP) if rnd.round_index > 1 else epochs
-        epochs, lr, deduped = _dedupe(epochs, lr, default_lr, tried)
-        if deduped:
-            hypothesis = (hypothesis + f"；该组合已在同一父模型上试过，确定性换轴为 epochs={epochs} lr={lr}")[:2000]
-    else:
-        epochs, lr, deduped = _dedupe(epochs, lr, default_lr, tried)
-        if deduped:
-            hypothesis = (hypothesis + f"；该组合已在同一父模型上试过，确定性换轴为 epochs={epochs} lr={lr}")[:2000]
+        parent_path = _parent_path(rnd)
+        parent = Model.load(parent_path)
+        if (parent.meta["task"] != task or parent.meta.get("profile") != profile
+                or task != ("classification" if profile == "A" else "regression")):
+            raise ValueError("task contract does not match the supplied checkpoint")
+        if profile == "B" and parent.meta.get("target_unit") != rnd.task.get("target_unit", "minutes"):
+            raise ValueError("bearing checkpoint and task target units differ")
+        data_deadline = started + min(45, max(4, wall * .42))
+        train_data, validation = stage_data(rnd, parent, min(hard_local_deadline, data_deadline))
+        gate = StageGate(profile, main_metric, direction, train_data, validation, parent, objective=True)
+        parent_score = gate.score(parent.predict(validation["x"]))
+        if main_metric not in parent_score.metrics or direction not in ("higher", "lower"):
+            raise ValueError("unsupported task metric contract")
+        config["current_parent_public_metrics"] = parent_score.metrics
+        config["parent_public_cohorts"] = parent_score.cohorts
+        config["train_rows"], config["validation_rows"] = len(train_data["y"]), len(validation["y"])
+        config["train_sha256"], config["validation_sha256"] = train_data["sha256"], validation["sha256"]
+        seed = parent.meta["seed"]
+    except (ValueError, TypeError, OSError, HarnessError) as exc:
+        prepare_error = type(exc).__name__
+        print(f"stage preparation failed: {prepare_error}", file=sys.stderr)
 
+    drift = prepare_error is None and (gate.shift > .20 or gate.out_of_range > .015)
+    menu = menus(profile, drift or (profile in ("B", "C") and rnd.round_index <= 2))
+    arm, epochs, lr, hypothesis, receipt = _call_model(
+        rnd, history, None if prepare_error else gate, parent_score, menu)
+    if prepare_error:
+        config.update(gate_result="prepare_failed", failure=prepare_error, decision_source="failure_fallback",
+                      experiment_status="prepare_failed")
+        return _finish(rnd, history, receipt, hypothesis, config, parent_id,
+                       "本轮数据或父 checkpoint 校验失败", "保留平台父模型，继续下一轮",
+                       [], [], started, processor_time, seed)
+
+    allowed = {row.get("artifact_id") for row in rnd.artifacts if isinstance(row, dict)}
+    ref_id, reference, reference_model = _reference(rnd, validation, parent, parent_score, gate)
+    window_key = f"{rnd.stage_id}:{validation['sha256']}"
+    windows = rehearsal.load(rnd.state_path, rnd.frame.get("run_id"), profile, len(parent.meta["paths"]))
+    old_windows = rehearsal.past(windows, window_key, train_data["sha256"], validation["sha256"])
+    historical_floor = rehearsal.retention_points(parent, old_windows, main_metric, direction)
+    config["historical"] = {"used_windows": len(old_windows), "current_parent_retention_proxy": historical_floor}
+    config["baseline_public_metrics"] = reference.metrics if reference else {}
+    config["baseline_public_cohorts"] = reference.cohorts if reference else {}
+    incumbent, selected, selected_model = parent_score, parent_id, parent
+    unhealthy = reference is not None and gate.check(parent_score, reference, improve=False) != "passed"
+    if unhealthy and ref_id in allowed and ref_id != parent_id:
+        if gate.check(reference, parent_score, improve=True) == "passed":
+            incumbent, selected, selected_model = reference, ref_id, reference_model
+            config.update(selected_source="history", decision_source="history_recheck")
+    config["platform_drift"] = {
+        "detector": "paired_public_and_feature_shift",
+        "status": "HARMFUL" if unhealthy else ("SHIFT" if drift else "STABLE"),
+        "feature_shift": round(gate.shift, 4), "out_of_range": round(gate.out_of_range, 4),
+        "parent_below_stage_floor": unhealthy,
+    }
+    config["selected_public_metrics"], config["selected_public_cohorts"] = incumbent.metrics, incumbent.cohorts
+    parent_metrics = stage_parent_metrics(rnd, validation["sha256"])
+    carried_metrics = {}
+    if profile == "C" and old_windows and not parent_metrics:
+        carried_metrics = stage_parent_metrics(rnd, validation["sha256"], history)
+    config["parent_platform_metrics"] = parent_metrics or carried_metrics
+    config["same_projection_parent_receipt"] = bool(carried_metrics)
+    if selected == parent_id:
+        config["selected_platform_metrics"] = config["parent_platform_metrics"]
+    measured = _previous_count(history, "measured_experiment")
+    if _eligible_skip(history, parent_id, train_data["sha256"], validation["sha256"],
+                      measured, unhealthy):
+        config.update(gate_result="unchanged_projection_after_plateau", experiment_status="training_skipped",
+                      decision_source="resource_policy")
+        return _finish(rnd, history, receipt, hypothesis, config, selected,
+                       "公开投影与已验证轮次一致，本轮跳过重复训练",
+                       "同一父模型近两次实验均未上线，保留当前模型", [], [], started, processor_time, seed)
+
+    explore = rnd.round_index <= 3 or drift or unhealthy or config["selected_source"] == "history"
+    if history and history[-1].get("selected_artifact_id") == parent_id:
+        previous = history[-1].get("configuration") or {}
+        explore |= (previous.get("selected_source") == "parent"
+                    or previous.get("validation_sha256") != config["validation_sha256"])
+    planned = recipes(profile, arm, epochs, lr, history, parent_id, train_data["sha256"], explore=explore)
     work = Path(os.environ.get("CONTEST_WORK", "/workspace"))
-    configs = [(epochs, lr)]
-    if task == "regression" and not fixed:
-        # 回归续训很便宜（B≈0.1s/C≈1s 每 epoch）：本轮内对 Qwen 建议 + 小网格各训一次，
-        # 只提交验证集最好的一个。梯度仍只用训练集，验证集仅用于选择。
-        for e, l in INNER_GRID:
-            if (e, l) not in configs and [e, l] not in tried:
-                configs.append((e, l))
-    proc, cand, chosen, inner = None, None, None, []
-    for idx, (e, l) in enumerate(configs):
-        out = work / f"cand{idx}"
-        p = _run_train(rnd, parent_ckpt, e, l, out, reset_moments=reset_moments)
-        if p.returncode != 0:
-            proc = proc or p
-            continue
-        rep = json.loads((out / "training.json").read_text())
-        score = _local_score(task, rep, out, parent_ckpt, rnd)
-        inner.append({"epochs": e, "learning_rate": l, **score})
-        if score.get("ok") and (chosen is None or score["key"] < chosen[2]["key"]):
-            chosen = (e, l, score, out)
-    if fixed and inner and chosen is None:
-        # B/C 与历史最优版一致：每轮都提交候选，由平台摘要门控（含 C 的 NASA 护栏）决定是否上线
-        chosen = (configs[0][0], configs[0][1], {}, work / "cand0")
-    if chosen is None and inner and task == "regression":
-        # 本轮所有候选在验证集上都不优于父模型：不提交、保留父模型（省平台测量，避免劣化上线）
-        tried_map = dict(state.get("tried") or {})
-        tried_map[parent_id] = list(tried) + [[i["epochs"], i["learning_rate"] if i["learning_rate"] is not None
-                                               else default_lr] for i in inner]
-        _save_state(rnd, {**state, "tried": tried_map, "stall": stall + 1})
-        rnd.finish(
-            selected_artifact_id=parent_id, hypothesis=hypothesis,
-            change_summary=f"本轮试了 {len(inner)} 组续训超参，验证集均未优于父模型，未提交候选",
-            reason=(f"门控判定：保留父模型。模型建议调用 {call_id}；本轮内搜索="
-                    f"{json.dumps(inner[:8], ensure_ascii=False)}")[:3900],
-            configuration={"inner_search": inner[:16], "model_call_id": call_id, "submitted": False},
-            seed=42, history_ids=[h["id"] for h in history],
-            model_call_ids=list(rnd.call_ids))
-        return
-    if chosen is None and inner:
-        first = next((i for i, c in enumerate(configs) if (work / f"cand{i}" / "training.json").exists()), None)
-        if first is not None:
-            chosen = (configs[first][0], configs[first][1], {}, work / f"cand{first}")
-    if chosen is not None:
-        epochs, lr, _, cand = chosen
-        proc = None
-    if proc is not None or cand is None:
-        proc = proc or SimpleNamespace(returncode=1, stderr="no candidate")
-        # 续训失败不让整轮失败（C1 无人干预跑完）：优雅保留父模型并正常结束本轮。
-        err = (proc.stderr.strip().splitlines() or ["非零退出"])[-1][:500]
-        rnd.finish(
-            selected_artifact_id=rnd.parent.artifact_id,
-            hypothesis=hypothesis,
-            change_summary=f"续训子进程失败，本轮保留父模型（{err}）"[:3900],
-            reason=f"官方续训失败：{err}；为保证无人干预跑完，保留父模型。模型调用 {call_id}。",
-            configuration={"epochs": epochs, "learning_rate": lr,
-                           "model_call_id": call_id, "train_failed": err},
-            seed=42, history_ids=[h["id"] for h in history],
-            model_call_ids=list(rnd.call_ids))
-        return
-    report = json.loads((cand / "training.json").read_text())
-    after = report.get("validation_after", {})
+    attempts, submitted_ids = [], []
+    change = "从平台父模型构建并验证候选"
+    reason = "保留当前模型"
+    try:
+        with tempfile.TemporaryDirectory(prefix="zhixun-round-", dir=work) as tmp:
+            sandbox = Path(tmp)
+            if (unhealthy or drift) and history and time.monotonic() + 3 < hard_local_deadline:
+                previous = history[-1].get("configuration") or {}
+                if previous.get("validation_sha256") != config["validation_sha256"]:
+                    recovered = _recheck_history(
+                        rnd, history, sandbox, parent, train_data, validation, old_windows,
+                        gate, incumbent, reference, {selected, parent_id, ref_id},
+                        deadline=hard_local_deadline, unhealthy=unhealthy)
+                    if recovered is not None:
+                        restored_id, selected_history_id, restored_score, restored_model = recovered
+                        retention = rehearsal.retention_points(restored_model, old_windows, main_metric, direction)
+                        if retention >= historical_floor - .45:
+                            selected, incumbent, selected_model = restored_id, restored_score, restored_model
+                            config.update(selected_source="history", decision_source="history_recheck",
+                                          selected_history_id=selected_history_id, selected_platform_metrics={},
+                                          selected_public_metrics=incumbent.metrics,
+                                          selected_public_cohorts=incumbent.cohorts)
+            local_deadline = min(hard_local_deadline, time.monotonic() + (19 if profile == "C" else 14))
+            measured_options = _measured_options(
+                history, parent_id, train_data["sha256"], validation["sha256"])
+            restored_specialists = ()
+            if profile in ("B", "C") and len(old_windows) >= 3 and time.monotonic() + 8 < local_deadline:
+                restored_specialists = _archived_specialist(rnd, history, sandbox, parent)
+            candidates, probe, attempts = search(
+                parent, train_data, validation, gate, incumbent, reference, planned,
+                local_deadline, old_windows, measured_options, restored_specialists)
+            config.update(experiment_status="local_trials" if attempts else "budget_exhausted",
+                          gate_result="no_safe_gain" if attempts else "budget_exhausted")
+            stage_measured = any(
+                (record.get("configuration") or {}).get("validation_sha256") == validation["sha256"]
+                and (record.get("configuration") or {}).get("measured_experiment") is True
+                for record in history)
+            probe_allowed = measured < 3 or (profile == "C" and not stage_measured)
+            measurement_only = not candidates and probe is not None and probe_allowed
+            if measurement_only:
+                candidates = [probe]
+            limit = rnd.limits.get("candidate_submissions_per_round")
+            count = max(0, min(2, limit)) if type(limit) is int else 2
+            config["candidate_measurements"] = []
+            bound_parent = config["parent_platform_metrics"] if selected == parent_id else {}
+            winner = None
+            ordinary = [c for c in candidates if not c.recipe.experimental]
+            challenger = next((c for c in candidates if c.recipe.experimental), None)
+            for position in range(1, count + 1):
+                if position > 1 and time.monotonic() + 10 >= hard_local_deadline:
+                    break
+                if position == 1:
+                    candidate = ordinary[0] if ordinary else challenger
+                elif winner is None:
+                    candidate = ordinary[1] if len(ordinary) > 1 else (challenger if ordinary else None)
+                elif (not winner[2].recipe.experimental
+                      and (winner[5] == "same_stage_platform"
+                           or (challenger is not None and challenger.recipe.arm.startswith("drift_")))):
+                    candidate = challenger
+                else:
+                    candidate = None
+                if candidate is None:
+                    break
+                recipe, strength = candidate.recipe, candidate.blend
+                actual_epochs = candidate.model.meta["epochs"] - parent.meta["epochs"]
+                details = dict(arm=recipe.arm, epochs=actual_epochs, learning_rate=recipe.lr,
+                               requested_epochs=recipe.epochs, blend=strength,
+                               candidate_trial=list(candidate.measurement),
+                               candidate_historical_retention_proxy=candidate.retention,
+                               candidate_public_metrics=candidate.score.metrics,
+                               candidate_public_cohorts=candidate.score.cohorts,
+                               guarded_drift_candidate=recipe.experimental,
+                               measurement_only=measurement_only)
+                config.update(details)
+                change = f"父模型续训 {recipe.arm}，epochs={actual_epochs}，lr={recipe.lr:g}，强度={strength:g}"
+                directory = sandbox / f"candidate-{position}"
+                try:
+                    _write_candidate(directory, candidate, config, parent, attempts)
+                except ValueError as exc:
+                    config["candidate_save_failure"] = type(exc).__name__
+                    config["gate_result"] = "invalid_candidate_checkpoint"
+                    reason = "候选检查点校验失败，保留有效模型"
+                    continue
+                try:
+                    response = rnd.submit_candidate(
+                        directory, hypothesis=hypothesis, change_summary=change,
+                        configuration={**config, "model_call_id": receipt.call_id},
+                        seed=seed, checkpoint_paths=[CHECKPOINT], code_paths=[], predict_argv=PREDICT_ARGV)
+                except HarnessError as exc:
+                    if position == 1:
+                        raise
+                    config["alternative_failure"] = exc.code
+                    break
+                submitted_ids.append(response["artifact_id"])
+                metrics = summary_metrics(response)
+                config["platform_metrics"] = metrics
+                config["experiment_status"] = "candidate_measured"
+                result = platform_check(gate, metrics, bound_parent, candidate.score, incumbent)
+                if (carried_metrics and result == "same_stage_platform"
+                        and candidate.retention + 1e-9 < historical_floor):
+                    # Reusing a receipt can rescue a previously unmeasurable
+                    # update. Require the complete historical score to hold
+                    # when that receipt is the reason the candidate passes.
+                    result = platform_check(gate, metrics, {}, candidate.score, incumbent)
+                config["gate_result"] = result
+                config["candidate_measurements"].append({
+                    "artifact_id": response["artifact_id"], "trial": list(candidate.measurement),
+                    "metrics": metrics, "gate_result": result,
+                })
+                probe_confirmed = (
+                    measurement_only and result == "same_stage_platform"
+                    and abs(metrics[main_metric] - bound_parent[main_metric]) >= (
+                        .008 if profile == "A" else .024 * bound_parent[main_metric])
+                    and gate.check(candidate.score, incumbent, improve=False) in ("passed", "main_metric_degraded")
+                )
+                if result not in PROMOTION_RESULTS or (measurement_only and not probe_confirmed):
+                    reason = f"候选未上线（{result if not measurement_only else '仅测量'}），保留有效模型"
+                    continue
+                if winner is not None:
+                    prior_metrics, prior_candidate = winner[1], winner[2]
+                    difference = metrics[main_metric] - prior_metrics[main_metric]
+                    improves_winner = difference > 1e-8 if direction == "higher" else difference < -1e-8
+                    same_stage = result == "same_stage_platform" and winner[5] == "same_stage_platform"
+                    protects_history = (recipe.arm == "drift_keep_specialist" and difference <= 1e-8
+                                        and candidate.retention > prior_candidate.retention + .025
+                                        and gate.gain(candidate.score, prior_candidate.score) >= -1e-8)
+                    improves_winner |= protects_history
+                    confirmed = same_stage or (recipe.arm.startswith("drift_") and
+                                               gate.paired_support(candidate.score, prior_candidate.score, .027))
+                    confirmed |= protects_history
+                    if (not improves_winner or not confirmed or platform_check(
+                            gate, metrics, prior_metrics, candidate.score,
+                            prior_candidate.score) != "same_stage_platform"):
+                        break
+                winner = (response["artifact_id"], metrics, candidate, details, change, result)
+            if winner is not None:
+                selected, metrics, candidate, details, change, result = winner
+                selected_model = candidate.model
+                config.update(details, selected_source="candidate", decision_source=result,
+                              gate_result=result, platform_metrics=metrics, selected_history_id=None,
+                              selected_public_metrics=candidate.score.metrics,
+                              selected_public_cohorts=candidate.score.cohorts,
+                              selected_platform_metrics=metrics)
+                reason = "候选通过本阶段同批比较及平台验证，采用本轮候选"
+            if not candidates:
+                if not attempts:
+                    change = "本轮可用训练时间不足"
+                else:
+                    reason = "本轮候选未同时达到主指标和分群安全线，保留有效模型"
+    except (OSError, ValueError, HarnessError, np.linalg.LinAlgError) as exc:
+        config.update(experiment_status="train_failed", gate_result="train_failed",
+                      failure=type(exc).__name__, decision_source="failure_fallback")
+        print(f"training or candidate RPC failed: {type(exc).__name__}", file=sys.stderr)
+        change = "候选训练或测量失败"
+        reason = "保留本轮已校验的可用模型，继续下一轮"
+    if config["selected_source"] == "history":
+        reason += "。恢复当前公开投影上重新验证过的授权历史模型"
+    config["historical"]["selected_retention_proxy"] = rehearsal.retention_points(
+        selected_model, old_windows, main_metric, direction)
+    if time.monotonic() + 3 < hard_local_deadline:
+        try:
+            edited = rehearsal.updated(windows, window_key, train_data, validation, selected, selected_model, main_metric)
+            if edited is not windows:
+                with tempfile.TemporaryDirectory(prefix="zhixun-state-", dir=work) as tmp:
+                    config["historical"]["state_saved"] = _save_native_state(rnd, parent_path, Path(tmp), edited)
+        except (OSError, ValueError) as exc:
+            config["historical"]["state_saved"] = False
+            print(f"stage snapshot unavailable: {type(exc).__name__}", file=sys.stderr)
+    return _finish(rnd, history, receipt, hypothesis, config, selected, change, reason,
+                   attempts, submitted_ids, started, processor_time, seed)
 
-    change = f"从父检查点续训 epochs={epochs} lr={lr if lr is not None else '默认'}"
-    seed = int(report.get("seed", 42))
-    configuration = {"epochs": epochs, "learning_rate": lr, "model_call_id": call_id,
-                     "validation_after": after, "deduped": deduped, "inner_search": inner[:16]}
-    submitted = rnd.submit_candidate(
-        cand, hypothesis=hypothesis, change_summary=change,
-        configuration=configuration, seed=seed,
-        checkpoint_paths=["checkpoint.npz"], code_paths=[], predict_argv=PREDICT_ARGV)
-    summary = submitted.get("summary") if isinstance(submitted, dict) else None
-    cand_metrics = summary.get("metrics") if isinstance(summary, dict) else None
-    cand_metrics = cand_metrics if isinstance(cand_metrics, dict) else {}
 
-    # 门控：以平台公开验证摘要为准；不优于父模型（或 NASA 明显恶化）则保留父模型
-    promote, decision = _decide_promote(task, parent_metrics, cand_metrics, report)
-    configuration["decision"] = decision
-    configuration["platform_metrics"] = cand_metrics
+@lru_cache(maxsize=2)
+def _prediction_model(path):
+    return Model.load(path)
 
-    if promote:
-        selected, verdict = submitted["artifact_id"], "采纳候选"
-    else:
-        selected, verdict = rnd.parent.artifact_id, "保留父模型"
 
-    metrics_map = dict(state.get("metrics") or {})
-    if cand_metrics:
-        metrics_map[submitted["artifact_id"]] = cand_metrics
-    tried_map = dict(state.get("tried") or {})
-    tried_map[parent_id] = list(tried) + [[epochs, lr if lr is not None else default_lr]] + \
-        [[i["epochs"], i["learning_rate"]] for i in inner if i["learning_rate"] is not None]
-    _save_state(rnd, {"metrics": metrics_map, "tried": tried_map,
-                      "stall": 0 if promote else stall + 1, "last_promoted": bool(promote)})
-    reason = (f"门控判定：{verdict}。模型建议调用 {call_id}；"
-              f"候选 vs 父模型比较={json.dumps(decision, ensure_ascii=False)}"[:3900])
-    rnd.finish(
-        selected_artifact_id=selected,
-        hypothesis=hypothesis, change_summary=change,
-        reason=reason, configuration=configuration, seed=seed,
-        history_ids=[h["id"] for h in history],
-        model_call_ids=list(rnd.call_ids))
+def predict(sample, model_dir):
+    from baselines.data import flatten
 
+    path = os.environ.get("CONTEST_ARTIFACT_PATH") or str(model_dir / CHECKPOINT)
+    model = _prediction_model(path)
+    paths, values = flatten(sample.inputs)
+    if paths != model.meta["paths"] or sample.task != model.meta["task"]:
+        raise ValueError("prediction schema differs from checkpoint")
+    prediction = model.predict(np.asarray([values], dtype=np.float64))[0]
+    if sample.task == "regression":
+        return {"value": float(prediction)}
+    # SDK requires a unique top score. Keep NumPy argmax semantics for ties.
+    top = int(prediction.argmax())
+    if np.count_nonzero(prediction == prediction[top]) > 1:
+        prediction[top] = np.nextafter(prediction[top], 1.0)
+    return [{"label": label, "score": float(score)}
+            for label, score in zip(model.meta["classes"], prediction)]

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -13,6 +15,8 @@ EXPECTED_ROWS = [445, 1244, 1586, 161, 197, 2300, 3613, 294, 470, 3600]
 
 @pytest.fixture(scope="module")
 def batches() -> list[Batch]:
+    if not all((Path(RAW) / f"batch{i}.dat").is_file() for i in range(1, 11)):
+        pytest.skip("public gas-sensor source files are required for this dataset test")
     return GasSensorAdapter(RAW).load_batches()
 
 

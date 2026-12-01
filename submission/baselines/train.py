@@ -1,5 +1,6 @@
 """Train or continue a CPU baseline from public train/validation JSONL only."""
 import argparse
+import copy
 from datetime import datetime, timezone
 import json
 import os
@@ -17,6 +18,39 @@ except ImportError:
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
+C_NASA_TOLERANCE = 0.05
+C_RMSE_TOLERANCE = 0.01
+C_EARLY_STOP_PATIENCE = 3
+
+
+def _better_validation(profile, task, current, best):
+    key = "macro_f1" if task == "classification" else "rmse"
+    value = current.get(key)
+    previous = best.get(key) if best else None
+    if not isinstance(value, (int, float)) or not np.isfinite(value):
+        return False
+    if profile == "C" and task == "regression" and best:
+        nasa = current.get("nasa_asymmetric_score")
+        previous_nasa = best.get("nasa_asymmetric_score")
+        if not all(isinstance(item, (int, float)) and np.isfinite(item)
+                   for item in (nasa, previous_nasa)):
+            return False
+        rmse_improved = value < previous and nasa <= previous_nasa * (1 + C_NASA_TOLERANCE)
+        nasa_improved = (nasa < previous_nasa * (1 - C_NASA_TOLERANCE)
+                         and value <= previous * (1 + C_RMSE_TOLERANCE))
+        return rmse_improved or nasa_improved
+    return previous is None or (value > previous if task == "classification" else value < previous)
+
+
+def _nasa_score(predicted, expected):
+    error = np.asarray(predicted) - np.asarray(expected)
+    exponent = np.where(error >= 0, error / 10.0, -error / 13.0)
+    return float(np.sum(np.expm1(np.minimum(exponent, 600.0))))
+
+
+def _reset_optimizer_moments(model):
+    for value in (*model.first.values(), *model.second.values()):
+        value.fill(0.0)
 
 
 def metrics(model, data):
@@ -34,11 +68,16 @@ def metrics(model, data):
             result["severe_miss_rate"] = float(np.sum((expected == severe) & (labels != severe)) / count) if count else None
         return result
     error = predicted - expected
-    return {"mae": float(np.mean(np.abs(error))), "rmse": float(np.sqrt(np.mean(error ** 2)))}
+    result = {"mae": float(np.mean(np.abs(error))),
+              "rmse": float(np.sqrt(np.mean(error ** 2)))}
+    if model.meta.get("profile") == "C":
+        result["nasa_asymmetric_score"] = _nasa_score(predicted, expected)
+    return result
 
 
 def train_run(profile, train_path, validation_path, output, *, resume=None, epochs=None,
-              learning_rate=None, batch_size=None, seed=None, stage_id="baseline", label_provenance=None):
+              learning_rate=None, batch_size=None, seed=None, stage_id="baseline",
+              label_provenance=None, reset_optimizer_moments=False):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("output must be a new directory; previous rounds are never overwritten")
@@ -81,12 +120,15 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
         raise ValueError("resume hidden width must match checkpoint; changing the profile does not migrate weights")
     if resume and config["seed"] != model.meta["seed"]:
         raise ValueError("resume profile must preserve the checkpoint's random seed")
-    if os.environ.get("BASELINE_RESET_OPTIMIZER_MOMENTS") == "1" and config["profile"] == "B":
-        for value in (*model.first.values(), *model.second.values()):
-            value.fill(0.0)
+    if reset_optimizer_moments:
+        if config["profile"] != "B":
+            raise ValueError("optimizer moment reset is only supported for B")
+        _reset_optimizer_moments(model)
     model.meta["profile"] = config["profile"]
     if bearing_rul:
         model.meta["target_unit"] = "minutes"
+    if config["profile"] == "C" and config["task"] == "regression":
+        model.meta["overestimate_weight"] = 1.0
     if learning_rate is not None:
         model.meta["learning_rate"] = learning_rate
     if batch_size is not None:
@@ -99,13 +141,26 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
     validation_before = metrics(model, validation)
     started = time.monotonic()
     records = []
+    best_model, best_validation, stale_epochs = None, None, 0
     for _ in range(count):
         loss = model.fit(train["x"], train["y"], 1)[0]
+        current_validation = metrics(model, validation)
         records.append({"epoch": model.meta["epochs"], "step": model.meta["steps"], "loss": loss,
-                        "validation": metrics(model, validation)})
+                        "validation": current_validation})
+        if _better_validation(config["profile"], config["task"],
+                              current_validation, best_validation):
+            best_model, best_validation = copy.deepcopy(model), current_validation
+            stale_epochs = 0
+        else:
+            stale_epochs += 1
+            if (config["profile"] == "C"
+                    and stale_epochs >= C_EARLY_STOP_PATIENCE):
+                break
     duration = time.monotonic() - started
-    if not records:
-        raise ValueError("at least one training epoch is required")
+    if best_model is None:
+        raise ValueError("training produced no finite validation metric")
+    trained_final_epochs = model.meta["epochs"]
+    model = best_model
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".baseline-", dir=output.parent) as temporary:
         staging = Path(temporary) / "result"
@@ -121,13 +176,18 @@ def train_run(profile, train_path, validation_path, output, *, resume=None, epoc
                   "profile_sha256": sha256(config_raw), "parent_checkpoint_sha256": parent,
                   "checkpoint_sha256": checkpoint_digest(checkpoint), "initial_steps": initial_steps,
                   "initial_epochs": initial_epochs, "final_steps": model.meta["steps"], "final_epochs": model.meta["epochs"],
+                   "trained_final_epochs": trained_final_epochs, "selected_epoch": model.meta["epochs"],
+                   "early_stopped": trained_final_epochs - initial_epochs < count,
                   "training_seconds": duration, "learning_rate": model.meta["learning_rate"], "batch_size": model.meta["batch_size"],
-                  "validation_before": validation_before, "validation_after": records[-1]["validation"],
+                  "validation_before": validation_before, "validation_after": best_validation,
+                  "best_validation": best_validation,
                   "configuration": {"hidden": model.meta["hidden"], "activation": "tanh", "optimizer": "Adam",
                       "adam_beta1": .9, "adam_beta2": .999, "adam_epsilon": 1e-8, "gradient_clip_norm": 5.0,
                       "feature_clip": [-10.0, 10.0], "normalization": "initial_training_mean_std",
                       "learning_rate": model.meta["learning_rate"], "batch_size": model.meta["batch_size"],
-                      "requested_epochs": count, "classes": model.meta["classes"]},
+                      "requested_epochs": count, "classes": model.meta["classes"],
+                       "overestimate_weight": model.meta.get("overestimate_weight", 1.0),
+                       "optimizer_moments_reset": bool(reset_optimizer_moments)},
                   "source_sha256": {name: sha256((ROOT / name).read_bytes()) for name in ("model.py", "data.py", "train.py", "predict.py")},
                   "label_provenance": provenance, "created_at": datetime.now(timezone.utc).isoformat()}
         if bearing_rul:
@@ -156,18 +216,14 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--stage-id", default="baseline")
     parser.add_argument("--label-provenance", help="Required only for historical B classification profiles: JSON with status and method")
-    parser.add_argument("--reset-optimizer-moments", action="store_true",
-                        help="B only: zero Adam first/second moments after resume (49-point version stagnation switch)")
+    parser.add_argument("--reset-optimizer-moments", action="store_true")
     args = parser.parse_args()
-    if args.reset_optimizer_moments:
-        if args.profile != "B":
-            parser.error("--reset-optimizer-moments is only supported for B")
-        os.environ["BASELINE_RESET_OPTIMIZER_MOMENTS"] = "1"
     if args.epochs is not None and not 1 <= args.epochs <= 10000:
         parser.error("epochs must be in 1..10000")
     report = train_run(args.profile, args.train, args.validation, args.output, resume=args.resume or args.from_baseline,
         epochs=args.epochs, learning_rate=args.learning_rate, batch_size=args.batch_size, seed=args.seed,
-        stage_id=args.stage_id, label_provenance=args.label_provenance)
+        stage_id=args.stage_id, label_provenance=args.label_provenance,
+        reset_optimizer_moments=args.reset_optimizer_moments)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))
 
 
